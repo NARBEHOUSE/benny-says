@@ -1,28 +1,146 @@
-// Canvas choice adapter; sequence playback and tone timing remain native.
-(function(){
- const status=document.createElement('div');status.id='classic-scan-status';status.hidden=true;status.style.cssText='display:none;height:40px;box-sizing:border-box';document.getElementById('wrap').insertBefore(status,canvas);
- let heldSpace=false,heldEnter=false,braking=false,cancelled=false,lastAuto=NarbeScanManager.getSettings().autoScan;
- const nativeSpeak=speak;let adapter;
- function labels(){return phase===Phase.MAIN?MAIN_MENU_ITEMS:phase===Phase.DIFFICULTY?DIFFICULTY_ITEMS:phase===Phase.SETTINGS?settingsItems:phase===Phase.PLAYER?NAMES.slice(0,colorCount):null}
- function action(item){
-  if(phase===Phase.MAIN){if(item.index===0){beep(0,60,0.5);phase=Phase.DIFFICULTY;diffHighlight=-1;speak('Select Difficulty');startAutoScan()}else if(item.index===1){phase=Phase.SETTINGS;settingsHighlight=-1;updateSettingsItems();speak('Settings');startAutoScan()}else exitApp()}
-  else if(phase===Phase.DIFFICULTY){if(item.index===3){phase=Phase.MAIN;mainHighlight=-1;speak('Main Menu');startAutoScan()}else{speak('Round 1');colorCount=[2,3,4][item.index];startNewGame()}}
-  else if(phase===Phase.SETTINGS)handleSettingsAction();else if(phase===Phase.PLAYER)handlePlayerPick(item.index);sync();
- }
- adapter=NarbeChoiceScanAdapter.create({holdThreshold:BACK_HOLD_THRESHOLD,stateHost:document.body,speak:text=>NarbeVoiceManager.speak(text),onSelect:action,onHighlight(item,s){
-  const i=item?.index??-1;if(phase===Phase.MAIN)mainHighlight=i;else if(phase===Phase.DIFFICULTY)diffHighlight=i;else if(phase===Phase.SETTINGS)settingsHighlight=i;else if(phase===Phase.PLAYER)highlightIndex=i;
-  const hidden=!(s.parked);if(status.hidden!==hidden){status.hidden=hidden;status.style.display=hidden?'none':'flex';canvas.style.height=hidden?'100%':'calc(100% - 40px)';resize()}
- }});
- function sync(){const list=labels();if(!list){adapter.sync(null);status.hidden=true;status.style.display='none';canvas.style.height='100%';resize();return false}adapter.setInputHeld(heldEnter||heldSpace&&!braking);adapter.sync({key:phase+(phase===Phase.PLAYER?':'+round:''),statusHost:status,items:list.map((label,index)=>({id:phase+':'+index,label,index}))});return true}
- function wrap(name){const original=window[name];window[name]=function(...args){const result=original.apply(this,args);sync();return result}}
- for(const name of ['handlePlayerPick','startNewGame','updateSettingsItems'])wrap(name);
- const settingsAction=handleSettingsAction;handleSettingsAction=function(){const index=settingsHighlight;sync();adapter.align(Phase.SETTINGS+':'+index);const result=settingsAction();sync();return result};
- startAutoScan=function(){clearInterval(autoScanTimer);autoScanTimer=null;sync()};stopAutoScan=startAutoScan;
- stepForward=()=>{sync();adapter.step(1)};stepBackward=()=>{sync();adapter.step(-1)};
- speak=function(text){sync();return adapter.active?adapter.announce(text):nativeSpeak(text)};
- window.classicChoiceDown=function(e){if(!['Space','Enter','NumpadEnter'].includes(e.code))return false;e.preventDefault();if(e.repeat)return true;void unlockAudio();sync();if(e.code==='Space'){heldSpace=true;braking=!!adapter.brakePress();if(!braking&&adapter.active){spaceIsDown=true;spaceDownAt=performance.now();cancelBackScanIfAny();backScanTimer=setTimeout(()=>{if(!heldSpace)return;isBackScanActive=true;backScanInterval=setInterval(()=>adapter.step(-1),NarbeScanManager.getScanInterval())},BACK_HOLD_THRESHOLD)}}else heldEnter=true;adapter.setInputHeld(heldEnter||heldSpace&&!braking);return true};
- window.classicChoiceUp=function(e){if(!['Space','Enter','NumpadEnter'].includes(e.code))return false;e.preventDefault();if(e.code==='Space'){if(!heldSpace)return true;heldSpace=false;if(braking)adapter.brakeRelease();else if(!isBackScanActive&&!cancelled&&adapter.active)adapter.step(1);braking=cancelled=false;spaceIsDown=false;cancelBackScanIfAny()}else{if(!heldEnter)return true;heldEnter=false;adapter.select()}adapter.setInputHeld(heldEnter||heldSpace&&!braking);sync();return true};
- function cancel(){heldSpace=heldEnter=braking=cancelled=spaceIsDown=false;cancelBackScanIfAny();adapter.cancelInput()}
- NarbeScanManager.subscribe(next=>{if(next.autoScan!==lastAuto&&heldSpace&&!braking){cancelled=true;cancelBackScanIfAny()}lastAuto=next.autoScan;sync()});window.addEventListener('blur',cancel);document.addEventListener('narbe-input-cancelled',cancel);
- window.classicChoice={getState:()=>adapter.getState(),getItems:()=>adapter.context?.items||[],sync,paused:index=>adapter.active&&adapter.getState()?.braked&&adapter.getState().index===index};sync();
+// Keep Hub speech, parking and one-switch braking on the shared choice adapter.
+(() => {
+  'use strict';
+  const status=document.createElement('div');
+  status.id='classic-scan-status';
+  status.hidden=true;
+  document.getElementById('wrap').prepend(status);
+  let heldSpace=false, heldEnter=false, braking=false, cancelled=false, reverse=false;
+  let holdTimer, reverseTimer, downContext='', lastAuto=NarbeScanManager.getSettings().autoScan;
+  const contextKey=()=>phase===Phase.PLAYER?phase+':'+round:phase;
+  const views=window.BennySaysView;
+  function choices() {
+    switch(phase) {
+      case Phase.MAIN:return MAIN_MENU_ITEMS;
+      case Phase.DIFFICULTY:return DIFFICULTY_ITEMS;
+      case Phase.SETTINGS:return settingsItems;
+      case Phase.PAUSE:return PAUSE_ITEMS;
+      case Phase.PLAYER:return [...NAMES.slice(0,colorCount),'Pause'];
+      default:return null;
+    }
+  }
+  function action({index}) {
+    switch(phase) {
+      case Phase.MAIN:
+        if(index===0){beep(0,60,.5);showMenu(Phase.DIFFICULTY,'Select difficulty')}
+        else if(index===1)showMenu(Phase.SETTINGS,'Settings');
+        else exitApp();
+        break;
+      case Phase.DIFFICULTY:
+        if(index===3)showMenu(Phase.MAIN,'Main menu');
+        else {colorCount=index+2;startNewGame();speak('Round 1')}
+        break;
+      case Phase.SETTINGS:handleSettingsAction(index);break;
+      case Phase.PLAYER:
+        if(index===colorCount)showMenu(Phase.PAUSE,'Paused');
+        else handlePlayerPick(index);
+        break;
+      case Phase.PAUSE:
+        if(index===0){highlightIndex=-1;phase=Phase.PLAYER;sync();speak('Your turn')}
+        else if(index===1)showMenu(Phase.SETTINGS,'Settings');
+        else if(index===2)showMenu(Phase.MAIN,'Main menu');
+        else exitApp();
+        break;
+    }
+  }
+  const adapter=NarbeChoiceScanAdapter.create({
+    holdThreshold:BACK_HOLD_THRESHOLD,stateHost:document.body,
+    speak:text=>NarbeVoiceManager.speak(text),
+    onSelect:action,
+    onHighlight(item,state) {
+      const i=item?.index??-1;
+      if(phase===Phase.MAIN)mainHighlight=i;
+      else if(phase===Phase.DIFFICULTY)diffHighlight=i;
+      else if(phase===Phase.SETTINGS)settingsHighlight=i;
+      else if(phase===Phase.PAUSE)pauseHighlight=i;
+      else if(phase===Phase.PLAYER)highlightIndex=i;
+      status.hidden=!state.parked;
+      views.render();
+    }
+  });
+  function sync() {
+    views.render();
+    const items=choices();
+    if(!items) {
+      adapter.sync(null);
+      status.hidden=true;
+      stopReverse();
+      return;
+    }
+    const order=phase===Phase.SETTINGS?settingOrder:items.map((_,i)=>i);
+    adapter.setInputHeld(heldEnter||heldSpace&&!braking);
+    adapter.sync({
+      key:contextKey(),statusHost:status,
+      items:order.map(index=>({id:phase+':'+index,label:items[index],index,element:views.getElement(phase,index)}))
+    });
+  }
+  function stopReverse() {
+    clearTimeout(holdTimer);clearInterval(reverseTimer);reverse=false;
+  }
+  function cancel() {
+    stopReverse();
+    heldSpace=heldEnter=braking=cancelled=false;
+    adapter.cancelInput();
+  }
+  function moveBack() {
+    if(heldSpace && downContext===contextKey() && adapter.active)adapter.step(-1);
+  }
+  const valid=e=>['Space','Enter','NumpadEnter'].includes(e.code);
+  window.addEventListener('keydown',e=>{
+    if(!valid(e))return;
+    e.preventDefault();
+    if(e.repeat||!adapter.active)return;
+    void unlockAudio();
+    sync();
+    downContext=contextKey();
+    if(e.code==='Space'){
+      heldSpace=true;
+      braking=!!adapter.brakePress();
+      if(!braking) {
+        stopReverse();
+        holdTimer=setTimeout(()=>{
+          if(!heldSpace)return;
+          reverse=true;
+          moveBack();
+          reverseTimer=setInterval(moveBack,NarbeScanManager.getScanInterval());
+        },BACK_HOLD_THRESHOLD);
+      }
+    }else heldEnter=true;
+    adapter.setInputHeld(heldEnter||heldSpace&&!braking);
+  });
+  window.addEventListener('keyup',e=>{
+    if(!valid(e))return;
+    e.preventDefault();
+    if(e.code==='Space') {
+      if(!heldSpace)return;
+      heldSpace=false;
+      if(braking)adapter.brakeRelease();
+      else if(!reverse && !cancelled && adapter.active && downContext===contextKey())adapter.step(1);
+      braking=cancelled=false;
+      stopReverse();
+    } else {
+      if(!heldEnter)return;
+      heldEnter=false;
+      if(adapter.active && downContext===contextKey())adapter.select();
+    }
+    sync();
+  });
+  NarbeScanManager.subscribe(next=>{
+    if(next.autoScan!==lastAuto&&heldSpace&&!braking){cancelled=true;stopReverse()}
+    lastAuto=next.autoScan;
+    updateSettingsItems();sync();
+  });
+  window.addEventListener('blur',cancel);
+  document.addEventListener('narbe-input-cancelled',cancel);
+  window.classicChoice={
+    getState:()=>adapter.getState(),getItems:()=>adapter.active?adapter.context?.items||[]:[],sync,
+    paused:index=>adapter.active&&adapter.getState().braked&&adapter.getState().id===phase+':'+index,
+    announce:text=>adapter.announce(text),
+    align(index,screen){if(screen===phase&&adapter.active)adapter.align(phase+':'+index)},
+    activate(index,screen) {
+      if(screen!==phase||!adapter.active||!Number.isInteger(index)||index<0||index>=choices().length)return;
+      adapter.align(phase+':'+index);adapter.select();sync();
+    }
+  };
+  sync();
 })();
