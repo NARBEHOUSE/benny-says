@@ -19,6 +19,7 @@ window.BennySaysView=(()=>{
     svg.append(line);button.append(svg);
   }
   let lastKey='',lastPhase='',lastFocus=-1,buttons=[],pads=[];
+  NarbeScanManager.subscribe(()=>{ lastKey=''; });
   const menuTitle={
     main:'Benny Says',difficulty:'Choose a level',settings:'Settings',pause:'Paused',gameover:'Game over'
   };
@@ -88,7 +89,8 @@ window.BennySaysView=(()=>{
     document.body.classList.toggle('still',still());
     $('menu-ui').hidden=!menu;$('play-hud').hidden=menu;
     $('pads').hidden=phase!==Phase.PLAYER;
-    text('control-hint',auto?'Enter to choose · Tap to select':'Space to move · Enter to choose · Tap to select');
+    const {scan,select}=window.NarbeSwitchInput.hints();
+    text('control-hint',(auto?'':scan+' to move · ')+select+' to choose · Tap to select');
     if(lastPhase!==phase) {
       lastFocus=-1;
       if(menu) {buildMenu();$('menu-ui').scrollTop=0}
